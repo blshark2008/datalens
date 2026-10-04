@@ -254,6 +254,8 @@ services:
   ui:
     container_name: datalens-ui
     image: ghcr.io/blshark2008/datalens-ui:custom
+    volumes:
+      - ./nginx-ui.conf:/etc/nginx/nginx.conf:ro	
     environment:
       APP_MODE: full
       APP_ENV: production

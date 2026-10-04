@@ -195,6 +195,8 @@ services:
       file: docker-compose.yaml
       service: ui
     image: datalens-dev:ui
+    volumes:
+      - ./nginx-ui.conf:/etc/nginx/nginx.conf:ro	
     build:
       context: ./dev/nodejs
       args:
