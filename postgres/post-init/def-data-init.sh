@@ -40,8 +40,8 @@ CREATE TABLE IF NOT EXISTS plan_metrics (
     created_at TIMESTAMP DEFAULT NOW()
 );
 
-GRANT ALL ON ALL TABLES IN SCHEMA public TO pg-user;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO pg-user;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO "pg-user";
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "pg-user";
 SQL
 
 echo "=== Проверка published_id ==="
