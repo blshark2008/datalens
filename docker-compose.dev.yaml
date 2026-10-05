@@ -195,8 +195,6 @@ services:
       file: docker-compose.yaml
       service: ui
     image: datalens-dev:ui
-    volumes:
-      - ./nginx-ui.conf:/etc/nginx/nginx.conf:ro	
     build:
       context: ./dev/nodejs
       args:
@@ -223,6 +221,7 @@ services:
       - ./dev/.env.empty:/opt/app/.env
       - node-modules-ui:/opt/app/node_modules
       - pnpm-store:/opt/app/.pnpm-store
+      - ./nginx-ui.conf:/etc/nginx/nginx.conf:ro
     ports:
       - 8080:8080
       - 8880:8880

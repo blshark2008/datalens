@@ -58,6 +58,9 @@ docker compose up -d
 
 docker exec -i datalens-postgres bash < ~/datalens-fork/datalens/postgres/post-init/def-data-init.sh
 
+Должна автоматом отработать, но на всякий
+docker exec -i datalens-postgres bash < ~/datalens-fork/datalens/postgres/post-init/post-init.sh  
+
 
 
 
