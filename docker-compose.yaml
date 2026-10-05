@@ -255,6 +255,7 @@ services:
     image: ghcr.io/blshark2008/datalens-ui:custom
     volumes:
       - ./nginx-ui.conf:/etc/nginx/nginx.conf:ro	
+      - ./logo-config.json:/opt/app/dist/logo-config.json:ro	  
     environment:
       APP_MODE: full
       APP_ENV: production
