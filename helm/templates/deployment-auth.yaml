@@ -44,6 +44,44 @@ spec:
             - name: AUTH_SIGNUP_DISABLED
               value: "true"
             {{- end }}
+            - name: AUTH_TYPE
+              value: {{ .Values.features.auth.type | default "NATIVE" | quote }}
+            {{- if and .Values.features.auth.two_factor (not .Values.features.auth.two_factor.enabled) }}
+            - name: AUTH_TWO_FACTOR_DISABLED
+              value: "true"
+            {{- end }}
+            {{- if and .Values.features.auth.two_factor .Values.features.auth.two_factor.issuer }}
+            - name: AUTH_TWO_FACTOR_ISSUER
+              value: {{ .Values.features.auth.two_factor.issuer | quote }}
+            {{- end }}
+            {{- if and .Values.features.auth.ldap .Values.features.auth.ldap.enabled }}
+            - name: AUTH_LDAP_URL
+              value: {{ .Values.features.auth.ldap.url | quote }}
+            - name: AUTH_LDAP_BIND_DN
+              value: {{ .Values.features.auth.ldap.bind_dn | quote }}
+            - name: AUTH_LDAP_BIND_PASSWORD
+              value: {{ .Values.features.auth.ldap.bind_password | quote }}
+            - name: AUTH_LDAP_SEARCH_BASE
+              value: {{ .Values.features.auth.ldap.search_base | quote }}
+            - name: AUTH_LDAP_SEARCH_FILTER
+              value: {{ .Values.features.auth.ldap.search_filter | quote }}
+            - name: AUTH_LDAP_SEARCH_ATTRIBUTES
+              value: {{ .Values.features.auth.ldap.search_attributes | quote }}
+            - name: AUTH_LDAP_TLS_ENABLED
+              value: {{ .Values.features.auth.ldap.tls_enabled | quote }}
+            - name: AUTH_LDAP_TLS_CA_CERT
+              value: {{ .Values.features.auth.ldap.tls_ca_cert | quote }}
+            - name: AUTH_LDAP_LOGIN_ATTRIBUTE
+              value: {{ .Values.features.auth.ldap.login_attribute | quote }}
+            - name: AUTH_LDAP_EMAIL_ATTRIBUTE
+              value: {{ .Values.features.auth.ldap.email_attribute | quote }}
+            - name: AUTH_LDAP_FIRST_NAME_ATTRIBUTE
+              value: {{ .Values.features.auth.ldap.first_name_attribute | quote }}
+            - name: AUTH_LDAP_LAST_NAME_ATTRIBUTE
+              value: {{ .Values.features.auth.ldap.last_name_attribute | quote }}
+            - name: AUTH_LDAP_ID_ATTRIBUTE
+              value: {{ .Values.features.auth.ldap.id_attribute | quote }}
+            {{- end }}
             - name: US_ENDPOINT
               value: http://app-us-cip:8080
             - name: TOKEN_PRIVATE_KEY

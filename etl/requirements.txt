@@ -1,0 +1,17 @@
+# ETL dependencies for 1C:ZUP Cardio integration
+
+# HTTP client for OData
+requests>=2.31.0
+urllib3>=2.0.0
+
+# Database
+psycopg2-binary>=2.9.0
+SQLAlchemy>=2.0.0
+pandas>=2.0.0
+
+# Configuration
+python-dotenv>=1.0.0
+pyyaml>=6.0
+
+# Logging
+python-json-logger>=2.0.0

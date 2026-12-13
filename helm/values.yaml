@@ -147,6 +147,29 @@ features:
     enabled: true
     signup: true
     disable_wildcard_cookie: true
+    # NATIVE — только локальные пользователи, LDAP — дополнительно авторизация в каталоге
+    type: NATIVE
+    # Двухфакторная аутентификация (TOTP).
+    # Включена по умолчанию; каждый пользователь может включить/выключить её в профиле.
+    two_factor:
+      enabled: true
+      # Имя, отображаемое в приложении-аутентификаторе
+      issuer: DataLens
+    ldap:
+      enabled: false
+      url: null
+      bind_dn: null
+      bind_password: null
+      search_base: null
+      search_filter: '(uid={{username}})'
+      search_attributes: 'uid,mail,givenName,sn,cn'
+      tls_enabled: false
+      tls_ca_cert: null
+      login_attribute: uid
+      email_attribute: mail
+      first_name_attribute: givenName
+      last_name_attribute: sn
+      id_attribute: dn
   demo:
     enabled: true
   hc:

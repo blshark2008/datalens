@@ -14,6 +14,10 @@
 🎨 Кастомизация брендинга
 Возможность заменить логотип и текст в интерфейсе под нужды учреждения
 Актуально для внутреннего использования — сотрудники видят бренд своей организации
+🔐 Авторизация через LDAP
+Вход по учётным данным каталога (Active Directory / OpenLDAP) наравне с локальными пользователями
+LDAP-пользователи автоматически заводятся в платформе при первом успешном входе и получают роль по умолчанию
+Выдача прав на дашборды работает и для LDAP-пользователей: администратор назначает им доступ так же, как локальным
 
 
 ## Getting started
@@ -52,7 +56,56 @@ docker compose up -d
 
 ```
 
+### Авторизация через LDAP
+
+По умолчанию используется авторизация по локальным пользователям (`AUTH_TYPE=NATIVE`). Чтобы включить вход через LDAP-каталог, задайте переменные окружения для сервиса `auth` (в `docker-compose.yaml` или `.env`):
+
+```dotenv
+AUTH_TYPE=LDAP
+AUTH_LDAP_URL=ldap://ldap.example.org:389
+AUTH_LDAP_BIND_DN=cn=admin,dc=example,dc=org
+AUTH_LDAP_BIND_PASSWORD=secret
+AUTH_LDAP_SEARCH_BASE=ou=users,dc=example,dc=org
+AUTH_LDAP_SEARCH_FILTER=(uid={{username}})
+AUTH_LDAP_SEARCH_ATTRIBUTES=uid,mail,givenName,sn,cn
+AUTH_LDAP_TLS_ENABLED=false
+AUTH_LDAP_LOGIN_ATTRIBUTE=uid
+AUTH_LDAP_EMAIL_ATTRIBUTE=mail
+AUTH_LDAP_FIRST_NAME_ATTRIBUTE=givenName
+AUTH_LDAP_LAST_NAME_ATTRIBUTE=sn
+AUTH_LDAP_ID_ATTRIBUTE=dn
 ```
+
+Поддерживаемые переменные:
+
+| Переменная | Назначение | Значение по умолчанию |
+| --- | --- | --- |
+| `AUTH_TYPE` | Тип авторизации: `NATIVE` или `LDAP` | `NATIVE` |
+| `AUTH_LDAP_URL` | Адрес LDAP-сервера (`ldap://` или `ldaps://`) | — |
+| `AUTH_LDAP_BIND_DN` | DN сервисной учётной записи для поиска | — |
+| `AUTH_LDAP_BIND_PASSWORD` | Пароль сервисной учётной записи | — |
+| `AUTH_LDAP_SEARCH_BASE` | База поиска пользователей | — |
+| `AUTH_LDAP_SEARCH_FILTER` | Фильтр поиска, `{{username}}` подставляется из поля логина | `(uid={{username}})` |
+| `AUTH_LDAP_SEARCH_ATTRIBUTES` | Список запрашиваемых атрибутов | — |
+| `AUTH_LDAP_TLS_ENABLED` | Включает проверку TLS при `ldaps://` | `false` |
+| `AUTH_LDAP_TLS_CA_CERT` | Корневой сертификат CA для TLS | — |
+| `AUTH_LDAP_LOGIN_ATTRIBUTE` | Атрибут логина | `uid` |
+| `AUTH_LDAP_EMAIL_ATTRIBUTE` | Атрибут e-mail | `mail` |
+| `AUTH_LDAP_FIRST_NAME_ATTRIBUTE` | Атрибут имени | `givenName` |
+| `AUTH_LDAP_LAST_NAME_ATTRIBUTE` | Атрибут фамилии | `sn` |
+| `AUTH_LDAP_ID_ATTRIBUTE` | Атрибут, используемый как уникальный идентификатор пользователя | `dn` |
+
+При первом успешном входе пользователь создаётся в `auth_users` с `idp_type=ldap` и получает роль по умолчанию (`datalens.viewer`). После этого он появляется в списке пользователей и ему можно назначать права на дашборды через раздел «Права на дашборды» так же, как локальным пользователям. Локальный администратор (`admin`) при этом продолжает входить по паролю.
+
+Для Helm-развёртывания параметры задаются в `values.yaml` в секции `features.auth.ldap`.
+
+Полное пошаговое руководство по настройке (примеры для Active Directory, OpenLDAP, FreeIPA, диагностика) — в файле [LDAP.md](LDAP.md).
+```
+
+## Двухфакторная аутентификация (2FA)
+
+Каждый пользователь может включить или выключить 2FA (TOTP) индивидуально; по умолчанию настройка включена. Полное описание реализации, маршрутов и переменных окружения — в файле [TWO_FACTOR_AUTH.md](TWO_FACTOR_AUTH.md).
+
 
 Для исправления подключения дефолтных данных выполнить скрипт 
 
