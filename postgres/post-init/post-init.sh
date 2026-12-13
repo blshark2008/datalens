@@ -91,3 +91,15 @@ END $$;
 EOSQL
 
 echo "  [post-init] dashboard_permissions table ready."
+
+echo "  [post-init] Creating app_settings table..."
+
+psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER}" --dbname "${POSTGRES_DB_US}" <<'EOSQL'
+CREATE TABLE IF NOT EXISTS app_settings (
+    key text PRIMARY KEY,
+    value jsonb NOT NULL DEFAULT '{}'::jsonb,
+    updated_at timestamp without time zone NOT NULL DEFAULT now()
+);
+EOSQL
+
+echo "  [post-init] app_settings table ready."
