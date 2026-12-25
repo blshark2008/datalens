@@ -190,6 +190,26 @@ services:
     networks:
       - default
   #
+  # Гарантирует наличие ./nginx-ui.conf на хосте до старта ui.
+  # Если файла нет, он создаётся из шаблона ./nginx-ui.conf.example.
+  nginx-ui-conf-init:
+    container_name: datalens-nginx-ui-conf-init
+    image: alpine:3.20
+    restart: "no"
+    volumes:
+      - ./:/work
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -s /work/nginx-ui.conf ]; then
+          echo "[nginx-ui-conf-init] /work/nginx-ui.conf already exists, skip"
+        else
+          cp /work/nginx-ui.conf.example /work/nginx-ui.conf
+          echo "[nginx-ui-conf-init] created /work/nginx-ui.conf from nginx-ui.conf.example"
+        fi
+    networks:
+      - default
+  #
   ui:
     extends:
       file: docker-compose.yaml
@@ -206,6 +226,7 @@ services:
     environment:
       - AUTH_ENDPOINT=${AUTH_ENDPOINT}
       - META_MANAGER_ENDPOINT=${META_MANAGER_ENDPOINT}
+      - DATA_LOADER_URL=http://data-loader:8080
       - FEATURE_WORKBOOK_EXPORT_ENABLED=true
       - POSTGRES_HOST=postgres
       - POSTGRES_USER=${POSTGRES_USER:-pg-user}
