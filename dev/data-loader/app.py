@@ -971,6 +971,7 @@ def upload_file():
     # sheet_name — отдельное поле, НЕ tableName
     sheet_name = request.form.get("sheet_name", "Данные")
     file_type = request.form.get("file_type", "reestr")
+    connection_id = request.form.get("connectionId")
 
     if not file.filename:
         return jsonify({"message": "Имя файла пустое"}), 400
@@ -981,11 +982,14 @@ def upload_file():
         tmp_path = tmp.name
 
     try:
+        # Параметры БД берём из подключения DataLens (или серверного дефолта).
+        db_config = resolve_db_config(connection_id)
+
         if file_type == "reestr":
-            loader = ReestrEventLoader(DB_CONFIG)
+            loader = ReestrEventLoader(db_config)
             result = loader.load_reestr_file(tmp_path, sheet_name=sheet_name)
         elif file_type == "meds_expense":
-            loader = CostDataLoader(DB_CONFIG)
+            loader = CostDataLoader(db_config)
             result = loader.load_cost_file(tmp_path, sheet_name=sheet_name)
         else:
             return jsonify({"message": f"Неизвестный тип файла: {file_type}"}), 400
@@ -999,6 +1003,8 @@ def upload_file():
             "skipped": result.get("skipped", 0),
             "log": result.get("log", [])
         })
+    except PlansConnectionError as exc:
+        return jsonify({"message": str(exc), "log": []}), 400
     except Exception as e:
         return jsonify({"message": f"Ошибка: {str(e)}", "log": []}), 500
     finally:
@@ -1035,12 +1041,12 @@ class PlansConnectionError(Exception):
     """Ошибка получения параметров подключения к БД планов."""
 
 
-def _env_plans_params():
-    """Параметры подключения к БД планов из переменных окружения (фолбэк)."""
+def _env_db_params():
+    """Параметры подключения к БД из переменных окружения (фолбэк)."""
     return {
         "host": os.environ.get("PLANS_DB_HOST") or os.environ.get("PG_HOST") or "postgres",
         "port": os.environ.get("PLANS_DB_PORT") or os.environ.get("PG_PORT") or "5432",
-        "dbname": os.environ.get("PLANS_DB_NAME") or os.environ.get("PG_DB") or "database_cardio",
+        "database": os.environ.get("PLANS_DB_NAME") or os.environ.get("PG_DB") or "database_cardio",
         "user": os.environ.get("PLANS_DB_USER") or os.environ.get("PG_USER") or "pg-user",
         "password": os.environ.get("PLANS_DB_PASSWORD") or os.environ.get("PG_PASSWORD") or "",
     }
@@ -1098,30 +1104,31 @@ def _resolve_connection_params(connection_id):
     return {
         "host": row["host"] or "localhost",
         "port": row["port"] or "5432",
-        "dbname": row["database"] or "",
+        "database": row["database"] or "",
         "user": row["username"] or "",
         "password": password,
     }
 
 
-def get_plans_connection(connection_id=None):
-    """Возвращает соединение с БД, в которой лежат таблицы планов.
+def resolve_db_config(connection_id=None):
+    """Параметры подключения к БД (host/port/database/user/password).
 
-    Параметры берутся из подключения DataLens (US-база). Если пароль получить
-    не удалось — используется фолбэк на переменные окружения PLANS_DB_*.
+    Берутся из подключения DataLens (US-база) по connection_id или из
+    DEFAULT_CONNECTION_ID; если пароль получить не удалось — фолбэк на
+    переменные окружения PLANS_DB_*/PG_*.
     """
     if not connection_id:
         # Единый серверный дефолт подключения (для всех пользователей).
         connection_id = os.environ.get("DEFAULT_CONNECTION_ID") or None
 
     if not connection_id:
-        params = _env_plans_params()
+        params = _env_db_params()
         app.logger.info(
-            "plans conn: env fallback, keys=%s, password set: %s",
+            "db conn: env fallback, keys=%s, password set: %s",
             list(params.keys()),
             bool(params.get("password")),
         )
-        return psycopg2.connect(**params)
+        return params
 
     if connection_id in _plans_conn_cache:
         params = dict(_plans_conn_cache[connection_id])
@@ -1130,28 +1137,33 @@ def get_plans_connection(connection_id=None):
         _plans_conn_cache[connection_id] = dict(params)
 
     app.logger.info(
-        "plans conn: id=%s keys=%s, password set: %s",
+        "db conn: id=%s keys=%s, password set: %s",
         connection_id,
         list(params.keys()),
         bool(params.get("password")),
     )
 
     if not params.get("password"):
-        env_params = _env_plans_params()
+        env_params = _env_db_params()
         if env_params.get("password"):
             app.logger.warning(
-                "plans conn: id=%s пароль из метаданных пуст, использую PLANS_DB_PASSWORD",
+                "db conn: id=%s пароль из метаданных пуст, использую PLANS_DB_PASSWORD",
                 connection_id,
             )
             params["password"] = env_params["password"]
 
     if not params.get("password"):
         raise PlansConnectionError(
-            "Не удалось получить пароль подключения к базе планов "
+            "Не удалось получить пароль подключения к базе "
             "(ни из метаданных DataLens, ни из PLANS_DB_PASSWORD)"
         )
 
-    return psycopg2.connect(**params)
+    return params
+
+
+def get_plans_connection(connection_id=None):
+    """Соединение с БД, в которой лежат таблицы планов."""
+    return psycopg2.connect(**resolve_db_config(connection_id))
 
 
 @app.errorhandler(PlansConnectionError)
