@@ -310,6 +310,7 @@ services:
       BI_API_ENDPOINT: http://control-api:8080
       BI_DATA_ENDPOINT: http://data-api:8080
       META_MANAGER_ENDPOINT: http://meta-manager:8080
+      DATA_LOADER_URL: http://data-loader:8080
 
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}

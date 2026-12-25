@@ -6,13 +6,23 @@ from typing import Dict, Any, List
 
 import pandas as pd
 import psycopg2
+from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Request as FlaskRequest
 from flask_cors import CORS
 import hashlib
 SALT = os.getenv("ANONYMIZATION_SALT", "fallback_default_salt")
 
+
+class DataLoaderRequest(FlaskRequest):
+    # Werkzeug по умолчанию ограничивает размер multipart-форм (500 КБ),
+    # из-за чего загрузка реестров больше этого размера падала с 413.
+    # Снимаем ограничение, чтобы принимать большие Excel-файлы.
+    max_form_memory_size = None
+
+
 app = Flask(__name__)
+app.request_class = DataLoaderRequest
 CORS(app)
 
 
@@ -990,6 +1000,332 @@ def upload_file():
         return jsonify({"message": f"Ошибка: {str(e)}", "log": []}), 500
     finally:
         os.unlink(tmp_path)
+
+
+# ============================================================
+# ПЛАНЫ (planmp, planvmpfb, plane_other)
+# ============================================================
+
+PLAN_TABLES = {
+    "planmp": {
+        "table": "planmp",
+        "key_fields": ["items_list_vmp"],
+        "fields": ["items_list_vmp", "p_count"],
+        "int_fields": ["p_count"],
+    },
+    "planvmpfb": {
+        "table": "planvmpfb",
+        "key_fields": ["group_vmp", "type_vmp", "list_vmp"],
+        "fields": ["group_vmp", "type_vmp", "list_vmp", "p_count"],
+        "int_fields": ["group_vmp", "p_count"],
+    },
+    "plane_other": {
+        "table": "plane_other",
+        "key_fields": ["name", "type_plane"],
+        "fields": ["name", "type_plane", "p_count"],
+        "int_fields": ["p_count"],
+    },
+}
+
+
+def _plan_norm(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        return value if value != "" else None
+    return value
+
+
+def _plan_key_tuple(row, key_fields):
+    return tuple(_plan_norm(row.get(k)) for k in key_fields)
+
+
+def _plan_normalize(cfg, row):
+    """Приводит поля строки к нужным типам. Возвращает (values, error)."""
+    values = {}
+    for f in cfg["fields"]:
+        v = row.get(f)
+        if isinstance(v, str):
+            v = v.strip()
+        if f in cfg["int_fields"]:
+            if v in (None, ""):
+                v = None
+            else:
+                try:
+                    v = int(v)
+                except (TypeError, ValueError):
+                    return None, f"поле «{f}» должно быть числом"
+        elif v == "":
+            v = None
+        values[f] = v
+
+    for k in cfg["key_fields"]:
+        if values.get(k) is None:
+            return None, f"не заполнено обязательное поле «{k}»"
+    if values.get("p_count") is None:
+        return None, "не заполнено количество (p_count)"
+    return values, None
+
+
+def _plan_fetch(cursor, cfg, year):
+    """Возвращает (prev_year, rows, prev_rows, next_year_has_data)."""
+    key_fields = cfg["key_fields"]
+    prev_year = year - 1
+
+    cursor.execute(
+        sql.SQL("SELECT {} FROM {} WHERE year = %s ORDER BY id").format(
+            sql.SQL(", ").join(
+                sql.Identifier(c) for c in ["id"] + cfg["fields"] + ["year"]
+            ),
+            sql.Identifier(cfg["table"]),
+        ),
+        (year,),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+
+    cursor.execute(
+        sql.SQL("SELECT {}, p_count FROM {} WHERE year = %s").format(
+            sql.SQL(", ").join(sql.Identifier(c) for c in key_fields),
+            sql.Identifier(cfg["table"]),
+        ),
+        (prev_year,),
+    )
+    prev_rows = [dict(r) for r in cursor.fetchall()]
+    prev_map = {_plan_key_tuple(r, key_fields): r["p_count"] for r in prev_rows}
+
+    for r in rows:
+        r["prev_count"] = prev_map.get(_plan_key_tuple(r, key_fields))
+
+    cursor.execute(
+        sql.SQL("SELECT COUNT(*) AS cnt FROM {} WHERE year = %s").format(
+            sql.Identifier(cfg["table"])
+        ),
+        (year + 1,),
+    )
+    next_year_has_data = cursor.fetchone()["cnt"] > 0
+
+    return prev_year, rows, prev_rows, next_year_has_data
+
+
+def _plan_find_id(cursor, cfg, values, year):
+    where = sql.SQL(" AND ").join(
+        sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(k))
+        for k in cfg["key_fields"]
+    )
+    cursor.execute(
+        sql.SQL("SELECT id FROM {} WHERE {} AND year = %s").format(
+            sql.Identifier(cfg["table"]), where
+        ),
+        [values[k] for k in cfg["key_fields"]] + [year],
+    )
+    found = cursor.fetchone()
+    return found["id"] if found else None
+
+
+def _plan_update(cursor, cfg, row_id, values):
+    set_sql = sql.SQL(", ").join(
+        sql.SQL("{} = %s").format(sql.Identifier(f)) for f in cfg["fields"]
+    )
+    cursor.execute(
+        sql.SQL("UPDATE {} SET {}, updated_at = now() WHERE id = %s").format(
+            sql.Identifier(cfg["table"]), set_sql
+        ),
+        [values[f] for f in cfg["fields"]] + [row_id],
+    )
+
+
+def _sync_plan_sequences(cursor):
+    """Выравнивает последовательности id с фактическими максимальными id.
+
+    Данные в таблицы планов могли вставляться с явно заданными id, из-за чего
+    последовательность «отстаёт» и вставка новых строк падает с duplicate key.
+    """
+    for cfg in PLAN_TABLES.values():
+        cursor.execute(
+            sql.SQL(
+                "SELECT setval(pg_get_serial_sequence(%s, 'id'), "
+                "GREATEST((SELECT COALESCE(MAX(id), 0) FROM {}), 1))"
+            ).format(sql.Identifier(cfg["table"])),
+            (cfg["table"],),
+        )
+
+
+def _plan_insert(cursor, cfg, values, year):
+    cols = cfg["fields"] + ["year"]
+    cursor.execute(
+        sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier(cfg["table"]),
+            sql.SQL(", ").join(sql.Identifier(c) for c in cols),
+            sql.SQL(", ").join(sql.Placeholder() for _ in cols),
+        ),
+        [values[f] for f in cfg["fields"]] + [year],
+    )
+
+
+@app.route("/api/internal/v1/data-loader/plans/<table_name>", methods=["GET"])
+def get_plans(table_name):
+    cfg = PLAN_TABLES.get(table_name)
+    if not cfg:
+        return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
+
+    year = request.args.get("year", type=int) or typedate.today().year
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            prev_year, rows, prev_rows, next_has_data = _plan_fetch(cur, cfg, year)
+        return jsonify({
+            "table": table_name,
+            "year": year,
+            "prev_year": prev_year,
+            "rows": rows,
+            "prev_rows": prev_rows,
+            "next_year_has_data": next_has_data,
+        })
+    finally:
+        conn.close()
+
+
+@app.route("/api/internal/v1/data-loader/plans/<table_name>", methods=["PUT"])
+def save_plans(table_name):
+    cfg = PLAN_TABLES.get(table_name)
+    if not cfg:
+        return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
+
+    data = request.get_json(silent=True) or {}
+    year = int(data.get("year") or typedate.today().year)
+    rows = data.get("rows") or []
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    errors = []
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _sync_plan_sequences(cur)
+            for idx, row in enumerate(rows):
+                values, error = _plan_normalize(cfg, row)
+                if error:
+                    errors.append(f"Строка {idx + 1}: {error}")
+                    continue
+
+                row_id = row.get("id")
+                if row_id:
+                    _plan_update(cur, cfg, row_id, values)
+                else:
+                    existing = _plan_find_id(cur, cfg, values, year)
+                    if existing:
+                        _plan_update(cur, cfg, existing, values)
+                    else:
+                        _plan_insert(cur, cfg, values, year)
+
+            if errors:
+                conn.rollback()
+                return jsonify({"message": "Не удалось сохранить план", "errors": errors}), 400
+
+            conn.commit()
+            prev_year, result_rows, prev_rows, next_has_data = _plan_fetch(cur, cfg, year)
+
+        return jsonify({
+            "message": "План сохранён",
+            "table": table_name,
+            "year": year,
+            "prev_year": prev_year,
+            "rows": result_rows,
+            "prev_rows": prev_rows,
+            "next_year_has_data": next_has_data,
+        })
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({"message": f"Ошибка сохранения: {exc}"}), 500
+    finally:
+        conn.close()
+
+
+@app.route("/api/internal/v1/data-loader/plans/<table_name>/<int:row_id>", methods=["DELETE"])
+def delete_plan(table_name, row_id):
+    cfg = PLAN_TABLES.get(table_name)
+    if not cfg:
+        return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                sql.SQL("DELETE FROM {} WHERE id = %s").format(sql.Identifier(cfg["table"])),
+                (row_id,),
+            )
+            deleted = cur.rowcount
+            conn.commit()
+        if not deleted:
+            return jsonify({"message": "Запись не найдена"}), 404
+        return jsonify({"message": "Запись удалена", "deleted": deleted})
+    finally:
+        conn.close()
+
+
+@app.route("/api/internal/v1/data-loader/plans/<table_name>/copy", methods=["POST"])
+def copy_plans(table_name):
+    cfg = PLAN_TABLES.get(table_name)
+    if not cfg:
+        return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
+
+    data = request.get_json(silent=True) or {}
+    from_year = int(data.get("from_year") or typedate.today().year)
+    to_year = from_year + 1
+
+    conn = psycopg2.connect(**DB_CONFIG)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _sync_plan_sequences(cur)
+            cur.execute(
+                sql.SQL("SELECT COUNT(*) AS cnt FROM {} WHERE year = %s").format(
+                    sql.Identifier(cfg["table"])
+                ),
+                (to_year,),
+            )
+            if cur.fetchone()["cnt"] > 0:
+                return jsonify({
+                    "message": f"На {to_year} год уже есть данные. Копирование отключено.",
+                }), 409
+
+            cur.execute(
+                sql.SQL("SELECT {} FROM {} WHERE year = %s ORDER BY id").format(
+                    sql.SQL(", ").join(sql.Identifier(c) for c in cfg["fields"]),
+                    sql.Identifier(cfg["table"]),
+                ),
+                (from_year,),
+            )
+            source_rows = [dict(r) for r in cur.fetchall()]
+
+            inserted = 0
+            for row in source_rows:
+                values, error = _plan_normalize(cfg, row)
+                if error:
+                    continue
+                if _plan_find_id(cur, cfg, values, to_year):
+                    continue
+                _plan_insert(cur, cfg, values, to_year)
+                inserted += 1
+
+            conn.commit()
+            _, result_rows, prev_rows, next_has_data = _plan_fetch(cur, cfg, to_year)
+
+        return jsonify({
+            "message": f"Скопировано {inserted} позиций",
+            "table": table_name,
+            "from_year": from_year,
+            "to_year": to_year,
+            "year": to_year,
+            "inserted": inserted,
+            "rows": result_rows,
+            "prev_rows": prev_rows,
+            "next_year_has_data": next_has_data,
+        })
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({"message": f"Ошибка копирования: {exc}"}), 500
+    finally:
+        conn.close()
 
 
 @app.route("/api/internal/v1/data-loader/health", methods=["GET"])
