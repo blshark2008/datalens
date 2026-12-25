@@ -10,6 +10,7 @@ from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, Request as FlaskRequest
 from flask_cors import CORS
+from cryptography.fernet import Fernet
 import hashlib
 SALT = os.getenv("ANONYMIZATION_SALT", "fallback_default_salt")
 
@@ -1006,6 +1007,84 @@ def upload_file():
 # ПЛАНЫ (planmp, planvmpfb, plane_other)
 # ============================================================
 
+# US-база DataLens (pg-us-db) — для чтения параметров подключений.
+US_DB_HOST = os.environ.get("US_DB_HOST", "postgres")
+US_DB_PORT = os.environ.get("US_DB_PORT", "5432")
+US_DB_NAME = os.environ.get("US_DB_NAME", "pg-us-db")
+US_DB_USER = os.environ.get("US_DB_USER", "pg-user")
+US_DB_PASSWORD = os.environ.get("US_DB_PASSWORD", "postgres")
+CONTROL_API_CRYPTO_KEY = os.environ.get("CONTROL_API_CRYPTO_KEY", "")
+
+_plans_conn_cache: Dict[str, Any] = {}
+
+
+def get_us_db_connection():
+    """Подключение к US-базе DataLens (для чтения параметров подключений)."""
+    return psycopg2.connect(
+        host=US_DB_HOST,
+        port=US_DB_PORT,
+        dbname=US_DB_NAME,
+        user=US_DB_USER,
+        password=US_DB_PASSWORD,
+    )
+
+
+def get_plans_connection(connection_id=None):
+    """Возвращает соединение с БД, в которой лежат таблицы планов.
+
+    Если connection_id не задан — используется БД из переменных окружения
+    (PG_*), как раньше. Если задан — параметры подключения читаются из US-базы
+    (аналогично сервису hand-data-api).
+    """
+    if not connection_id:
+        # Единый серверный дефолт подключения (для всех пользователей).
+        connection_id = os.environ.get("DEFAULT_CONNECTION_ID") or None
+
+    if not connection_id:
+        return psycopg2.connect(**DB_CONFIG)
+
+    if connection_id in _plans_conn_cache:
+        return psycopg2.connect(**_plans_conn_cache[connection_id])
+
+    us_conn = get_us_db_connection()
+    try:
+        with us_conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT r.data->>'host'      as host,
+                       r.data->>'port'      as port,
+                       r.data->>'db_name'   as database,
+                       r.data->>'username'  as username,
+                       e.unversioned_data->'password'->>'cypher_text' as enc_password
+                FROM entries e
+                JOIN revisions r ON r.rev_id = COALESCE(e.saved_id, e.published_id)
+                WHERE e.entry_id = %s::bigint
+                  AND e.is_deleted = false
+                """,
+                (connection_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise ValueError(f"Connection {connection_id} not found")
+    finally:
+        us_conn.close()
+
+    password = ""
+    if row["enc_password"] and CONTROL_API_CRYPTO_KEY:
+        key = CONTROL_API_CRYPTO_KEY.encode() if isinstance(CONTROL_API_CRYPTO_KEY, str) else CONTROL_API_CRYPTO_KEY
+        password = Fernet(key).decrypt(row["enc_password"].encode()).decode()
+
+    params = {
+        "host": row["host"] or "localhost",
+        "port": row["port"] or "5432",
+        "dbname": row["database"] or "",
+        "user": row["username"] or "",
+        "password": password,
+    }
+    _plans_conn_cache[connection_id] = params
+    return psycopg2.connect(**params)
+
+
 PLAN_TABLES = {
     "planmp": {
         "table": "planmp",
@@ -1170,8 +1249,9 @@ def get_plans(table_name):
         return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
 
     year = request.args.get("year", type=int) or typedate.today().year
+    connection_id = request.args.get("connectionId")
 
-    conn = psycopg2.connect(**DB_CONFIG)
+    conn = get_plans_connection(connection_id)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             prev_year, rows, prev_rows, next_has_data = _plan_fetch(cur, cfg, year)
@@ -1199,8 +1279,9 @@ def save_plans(table_name):
     data = request.get_json(silent=True) or {}
     year = int(data.get("year") or typedate.today().year)
     rows = data.get("rows") or []
+    connection_id = data.get("connectionId")
 
-    conn = psycopg2.connect(**DB_CONFIG)
+    conn = get_plans_connection(connection_id)
     errors = []
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -1250,7 +1331,9 @@ def delete_plan(table_name, row_id):
     if not cfg:
         return jsonify({"message": f"Неизвестная таблица: {table_name}"}), 404
 
-    conn = psycopg2.connect(**DB_CONFIG)
+    connection_id = request.args.get("connectionId")
+
+    conn = get_plans_connection(connection_id)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -1279,8 +1362,9 @@ def copy_plans(table_name):
     data = request.get_json(silent=True) or {}
     from_year = int(data.get("from_year") or typedate.today().year)
     to_year = from_year + 1
+    connection_id = data.get("connectionId")
 
-    conn = psycopg2.connect(**DB_CONFIG)
+    conn = get_plans_connection(connection_id)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             _sync_plan_sequences(cur)

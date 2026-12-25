@@ -227,6 +227,7 @@ services:
       - AUTH_ENDPOINT=${AUTH_ENDPOINT}
       - META_MANAGER_ENDPOINT=${META_MANAGER_ENDPOINT}
       - DATA_LOADER_URL=http://data-loader:8080
+      - DEFAULT_CONNECTION_ID=${DEFAULT_CONNECTION_ID:-}
       - FEATURE_WORKBOOK_EXPORT_ENABLED=true
       - POSTGRES_HOST=postgres
       - POSTGRES_USER=${POSTGRES_USER:-pg-user}
@@ -300,6 +301,13 @@ services:
       PG_USER: pg-user
       PG_DB: database_cardio
       PG_PASSWORD: postgres
+      US_DB_HOST: postgres
+      US_DB_PORT: 5432
+      US_DB_NAME: pg-us-db
+      US_DB_USER: pg-user
+      US_DB_PASSWORD: postgres
+      CONTROL_API_CRYPTO_KEY: ${CONTROL_API_CRYPTO_KEY}
+      DEFAULT_CONNECTION_ID: ${DEFAULT_CONNECTION_ID:-}
       PYTHONUNBUFFERED: 1
     depends_on:
       postgres:
