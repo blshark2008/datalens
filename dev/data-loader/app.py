@@ -1183,6 +1183,9 @@ def get_plans(table_name):
             "prev_rows": prev_rows,
             "next_year_has_data": next_has_data,
         })
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception("Ошибка получения плана %s за %s", table_name, year)
+        return jsonify({"message": f"Ошибка получения плана: {exc}"}), 500
     finally:
         conn.close()
 
@@ -1259,6 +1262,10 @@ def delete_plan(table_name, row_id):
         if not deleted:
             return jsonify({"message": "Запись не найдена"}), 404
         return jsonify({"message": "Запись удалена", "deleted": deleted})
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        app.logger.exception("Ошибка удаления плана %s id=%s", table_name, row_id)
+        return jsonify({"message": f"Ошибка удаления: {exc}"}), 500
     finally:
         conn.close()
 
