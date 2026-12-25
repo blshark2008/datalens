@@ -1,5 +1,6 @@
 import os
 import io
+import logging
 import tempfile
 from datetime import date as typedate
 from typing import Dict, Any, List
@@ -24,6 +25,7 @@ class DataLoaderRequest(FlaskRequest):
 
 app = Flask(__name__)
 app.request_class = DataLoaderRequest
+app.logger.setLevel(logging.INFO)
 CORS(app)
 
 
@@ -1029,23 +1031,35 @@ def get_us_db_connection():
     )
 
 
-def get_plans_connection(connection_id=None):
-    """Возвращает соединение с БД, в которой лежат таблицы планов.
+class PlansConnectionError(Exception):
+    """Ошибка получения параметров подключения к БД планов."""
 
-    Если connection_id не задан — используется БД из переменных окружения
-    (PG_*), как раньше. Если задан — параметры подключения читаются из US-базы
-    (аналогично сервису hand-data-api).
-    """
-    if not connection_id:
-        # Единый серверный дефолт подключения (для всех пользователей).
-        connection_id = os.environ.get("DEFAULT_CONNECTION_ID") or None
 
-    if not connection_id:
-        return psycopg2.connect(**DB_CONFIG)
+def _env_plans_params():
+    """Параметры подключения к БД планов из переменных окружения (фолбэк)."""
+    return {
+        "host": os.environ.get("PLANS_DB_HOST") or os.environ.get("PG_HOST") or "postgres",
+        "port": os.environ.get("PLANS_DB_PORT") or os.environ.get("PG_PORT") or "5432",
+        "dbname": os.environ.get("PLANS_DB_NAME") or os.environ.get("PG_DB") or "database_cardio",
+        "user": os.environ.get("PLANS_DB_USER") or os.environ.get("PG_USER") or "pg-user",
+        "password": os.environ.get("PLANS_DB_PASSWORD") or os.environ.get("PG_PASSWORD") or "",
+    }
 
-    if connection_id in _plans_conn_cache:
-        return psycopg2.connect(**_plans_conn_cache[connection_id])
 
+def _decrypt_password(value):
+    """Расшифровывает пароль подключения ключом control-api."""
+    if not value or not CONTROL_API_CRYPTO_KEY:
+        return ""
+    key = CONTROL_API_CRYPTO_KEY.encode() if isinstance(CONTROL_API_CRYPTO_KEY, str) else CONTROL_API_CRYPTO_KEY
+    try:
+        return Fernet(key).decrypt(value.encode()).decode()
+    except Exception:  # noqa: BLE001
+        app.logger.exception("Не удалось расшифровать пароль подключения")
+        return ""
+
+
+def _resolve_connection_params(connection_id):
+    """Читает параметры подключения из US-базы (аналогично hand-data-api)."""
     us_conn = get_us_db_connection()
     try:
         with us_conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -1055,7 +1069,9 @@ def get_plans_connection(connection_id=None):
                        r.data->>'port'      as port,
                        r.data->>'db_name'   as database,
                        r.data->>'username'  as username,
-                       e.unversioned_data->'password'->>'cypher_text' as enc_password
+                       e.unversioned_data->'password'->>'cypher_text' as enc_password,
+                       r.data->>'db_password' as data_db_password,
+                       r.data->>'password'    as data_password
                 FROM entries e
                 JOIN revisions r ON r.rev_id = COALESCE(e.saved_id, e.published_id)
                 WHERE e.entry_id = %s::bigint
@@ -1065,24 +1081,83 @@ def get_plans_connection(connection_id=None):
             )
             row = cur.fetchone()
             if not row:
-                raise ValueError(f"Connection {connection_id} not found")
+                raise PlansConnectionError(f"Подключение {connection_id} не найдено")
     finally:
         us_conn.close()
 
-    password = ""
-    if row["enc_password"] and CONTROL_API_CRYPTO_KEY:
-        key = CONTROL_API_CRYPTO_KEY.encode() if isinstance(CONTROL_API_CRYPTO_KEY, str) else CONTROL_API_CRYPTO_KEY
-        password = Fernet(key).decrypt(row["enc_password"].encode()).decode()
+    # Пароль: сначала зашифрованный из unversioned_data, затем возможные
+    # альтернативные ключи из метаданных ревизии (db_password/password).
+    password = _decrypt_password(row.get("enc_password"))
+    if not password:
+        for alt in (row.get("data_db_password"), row.get("data_password")):
+            if alt:
+                password = _decrypt_password(alt) or alt
+                if password:
+                    break
 
-    params = {
+    return {
         "host": row["host"] or "localhost",
         "port": row["port"] or "5432",
         "dbname": row["database"] or "",
         "user": row["username"] or "",
         "password": password,
     }
-    _plans_conn_cache[connection_id] = params
+
+
+def get_plans_connection(connection_id=None):
+    """Возвращает соединение с БД, в которой лежат таблицы планов.
+
+    Параметры берутся из подключения DataLens (US-база). Если пароль получить
+    не удалось — используется фолбэк на переменные окружения PLANS_DB_*.
+    """
+    if not connection_id:
+        # Единый серверный дефолт подключения (для всех пользователей).
+        connection_id = os.environ.get("DEFAULT_CONNECTION_ID") or None
+
+    if not connection_id:
+        params = _env_plans_params()
+        app.logger.info(
+            "plans conn: env fallback, keys=%s, password set: %s",
+            list(params.keys()),
+            bool(params.get("password")),
+        )
+        return psycopg2.connect(**params)
+
+    if connection_id in _plans_conn_cache:
+        params = dict(_plans_conn_cache[connection_id])
+    else:
+        params = _resolve_connection_params(connection_id)
+        _plans_conn_cache[connection_id] = dict(params)
+
+    app.logger.info(
+        "plans conn: id=%s keys=%s, password set: %s",
+        connection_id,
+        list(params.keys()),
+        bool(params.get("password")),
+    )
+
+    if not params.get("password"):
+        env_params = _env_plans_params()
+        if env_params.get("password"):
+            app.logger.warning(
+                "plans conn: id=%s пароль из метаданных пуст, использую PLANS_DB_PASSWORD",
+                connection_id,
+            )
+            params["password"] = env_params["password"]
+
+    if not params.get("password"):
+        raise PlansConnectionError(
+            "Не удалось получить пароль подключения к базе планов "
+            "(ни из метаданных DataLens, ни из PLANS_DB_PASSWORD)"
+        )
+
     return psycopg2.connect(**params)
+
+
+@app.errorhandler(PlansConnectionError)
+def handle_plans_connection_error(exc):
+    # Ошибки подключения отдаём как 400 с понятным сообщением, а не 500.
+    return jsonify({"message": str(exc)}), 400
 
 
 PLAN_TABLES = {
