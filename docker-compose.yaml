@@ -310,6 +310,7 @@ services:
       BI_DATA_ENDPOINT: http://data-api:8080
       META_MANAGER_ENDPOINT: http://meta-manager:8080
       DATA_LOADER_URL: http://data-loader:8080
+      DEFAULT_CONNECTION_ID: ${DEFAULT_CONNECTION_ID:-}
 
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
@@ -357,6 +358,13 @@ services:
       PG_USER: pg-user
       PG_DB: database_cardio
       PG_PASSWORD: postgres
+      US_DB_HOST: postgres
+      US_DB_PORT: 5432
+      US_DB_NAME: pg-us-db
+      US_DB_USER: pg-user
+      US_DB_PASSWORD: postgres
+      CONTROL_API_CRYPTO_KEY: ${CONTROL_API_CRYPTO_KEY}
+      DEFAULT_CONNECTION_ID: ${DEFAULT_CONNECTION_ID:-}
       PYTHONUNBUFFERED: 1
     depends_on:
       postgres:
