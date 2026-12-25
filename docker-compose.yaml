@@ -272,6 +272,26 @@ services:
     networks:
       - default
   #
+  # Гарантирует наличие ./nginx-ui.conf на хосте до старта ui.
+  # Если файла нет, он создаётся из шаблона ./nginx-ui.conf.example.
+  nginx-ui-conf-init:
+    container_name: datalens-nginx-ui-conf-init
+    image: alpine:3.20
+    restart: "no"
+    volumes:
+      - ./:/work
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -s /work/nginx-ui.conf ]; then
+          echo "[nginx-ui-conf-init] /work/nginx-ui.conf already exists, skip"
+        else
+          cp /work/nginx-ui.conf.example /work/nginx-ui.conf
+          echo "[nginx-ui-conf-init] created /work/nginx-ui.conf from nginx-ui.conf.example"
+        fi
+    networks:
+      - default
+  #
   ui:
     container_name: datalens-ui
     image: ghcr.io/blshark2008/datalens-ui:custom
@@ -317,7 +337,10 @@ services:
       AUTH_TOKEN_PUBLIC_KEY: ${AUTH_TOKEN_PUBLIC_KEY:------BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+HICDZMfimMIiGdd0dPr\n2N3zxHOJqiVXuvUj/aBBS7c8760rJUh4344sP/0Gid558yH/v1MtzZ0R9w09v6gb\nSNrSiNwIUNGPhbnm9Jf+kMezsI/rkcIdoVm3KJ8CFUYy6MRPzW7iJmIVRHBb82v1\nmAYCCQFU6IRtFIa9hQ8wedWwxqXZekSNS+6NB37dmmQB9kz2E3MY+KRLigOh4i3p\nCZ1ti3HVvMa9Rlgk9FmoWExzub5ECChqwm+vn8yFXjYW7kUSClcV2xx4nbQWqjrR\nyyLk6W2BNOuCFVvz0j+5XkpLAt7tljtVZc+572HBEKpF2mAdmAip5NzeDhKqucJ+\nZQIDAQAB\n-----END PUBLIC KEY-----}
       AUTH_SIGNUP_DISABLED: ${AUTH_SIGNUP_DISABLED:-false}
     depends_on:
-      - us
+      nginx-ui-conf-init:
+        condition: service_completed_successfully
+      us:
+        condition: service_started
     ports:
       - ${UI_PORT:-8080}:8080
     networks:

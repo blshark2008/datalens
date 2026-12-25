@@ -23,3 +23,6 @@ docker-compose.tmp.yaml
 docker-compose.production.yaml
 
 dist/
+
+# nginx config for datalens-ui: generated at startup from nginx-ui.conf.example
+nginx-ui.conf

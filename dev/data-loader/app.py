@@ -9,28 +9,29 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+import hashlib
+SALT = os.getenv("ANONYMIZATION_SALT", "fallback_default_salt")
 
 app = Flask(__name__)
 CORS(app)
 
-# ============================================================
-# ЗАГЛУШКИ для функций, которые не вошли в класс
-# ============================================================
 
-VMP_SURGERY_MAP: Dict[int, Any] = {}
 
-def anonymize_name(full_name: str) -> str:
-    if not full_name or pd.isna(full_name):
+from vmp_surgery_map import ensure_vmp_surgery_map_table, get_surgery_short_name
+
+
+def anonymize_name(full_name: str):
+    """
+    Возвращает SHA-256 хеш от ФИО + соль.
+    Соль нужна для защиты от словарных атак.
+    """
+    if not full_name:
         return None
-    parts = str(full_name).split()
-    if len(parts) >= 2:
-        return f"{parts[0]} {parts[1][0]}."
-    return str(full_name)
-
-def get_surgery_short_name(year, items_list, vmp_num_group, hosp_list_opers, surgery_map):
-    if not items_list:
-        return None
-    return str(items_list)[:200]
+    # Приводим к строке и нормализуем
+    full_name_str = str(full_name).strip().lower()
+    # Добавляем соль и хешируем
+    hash_input = (full_name_str + SALT).encode('utf-8')
+    return hashlib.sha256(hash_input).hexdigest()
 
 
 # ============================================================
@@ -135,6 +136,13 @@ class ReestrEventLoader:
             conn = psycopg2.connect(**self.db_config)
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             self._log(f"✅ Подключено к БД для загрузки реестра: {file_path}")
+
+            # Гарантируем наличие и первичное заполнение справочника vmp_surgery_map,
+            # чтобы get_surgery_short_name() ниже мог читать из него данные.
+            ensure_vmp_surgery_map_table(cursor)
+            conn.commit()
+            self._log("✅ Справочник vmp_surgery_map проверен/создан")
+
             self._log(f"📋 Чтение файла, лист: «{sheet_name}»")
 
             df = pd.read_excel(
@@ -216,7 +224,10 @@ class ReestrEventLoader:
             df.rename(columns={k: v for k, v in column_mapping.items() if k in df.columns}, inplace=True)
 
             if 'finance_hosp' in df.columns and 'shifr_gosp' in df.columns:
-                df['source'] = df['finance_hosp'].astype(str) + ' (' + df['shifr_gosp'].astype(str) + ')'
+                df['source'] = [
+                    f"{finance_hosp} ({shifr_gosp})"
+                    for finance_hosp, shifr_gosp in zip(df['finance_hosp'], df['shifr_gosp'])
+                ]
             else:
                 df['source'] = 'Неизвестно'
 
@@ -402,10 +413,10 @@ class ReestrEventLoader:
                                     items_list_VMP = None
                                     print(f"⚠️ Не найдено совпадение для vmp_num_group={vmp_num_group_int}, vmp_name={vmp_typ_vmp_str}, year={p_year} и year+1={p_year + 1}")
                                     
-                            list_vmp = get_surgery_short_name(p_year, items_list, vmp_num_group, None, VMP_SURGERY_MAP)
+                            list_vmp = get_surgery_short_name(cursor, p_year, items_list, vmp_num_group, None)
                             if int(vmp_num_group) == 64:
-                                list_vmp_64 = get_surgery_short_name(p_year, items_list, vmp_num_group, hosp_list_opers, VMP_SURGERY_MAP)
-                                
+                                list_vmp_64 = get_surgery_short_name(cursor, p_year, items_list, vmp_num_group, hosp_list_opers)
+                               
                                     
                     except (ValueError, TypeError):
                         # vmp_num_group не является числом — пропускаем
@@ -957,7 +968,6 @@ def upload_file():
         tmp_path = tmp.name
 
     try:
-        
         if file_type == "reestr":
             loader = ReestrEventLoader(DB_CONFIG)
             result = loader.load_reestr_file(tmp_path, sheet_name=sheet_name)
@@ -965,8 +975,9 @@ def upload_file():
             loader = CostDataLoader(DB_CONFIG)
             result = loader.load_cost_file(tmp_path, sheet_name=sheet_name)
         else:
-            result = None
-        
+            return jsonify({"message": f"Неизвестный тип файла: {file_type}"}), 400
+
+        result = result or {}
         return jsonify({
             "message": "Файл обработан",
             "rows": result.get("total", 0),
