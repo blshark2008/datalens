@@ -103,3 +103,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 EOSQL
 
 echo "  [post-init] app_settings table ready."
+
+echo "  [post-init] Creating ru_regions_geo table and seeding data..."
+
+if [ -f "/init/post-init/ru-regions-geo.sql" ]; then
+  psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER}" --dbname "${POSTGRES_DB_US}" \
+    -f /init/post-init/ru-regions-geo.sql
+  echo "  [post-init] ru_regions_geo table ready."
+else
+  echo "  [post-init] ru-regions-geo.sql not found, skip."
+fi
