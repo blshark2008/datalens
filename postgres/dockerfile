@@ -80,6 +80,9 @@ RUN sed -i 's|_main() {|_main() {\n        export PGPORT="\${PGPORT:-\$POSTGRES_
 # demo data
 COPY ./demo-data/ /init/demo-data/
 
+# post-init data (e.g. ru_regions_geo seed)
+COPY ./post-init/ /init/post-init/
+
 ENTRYPOINT ["docker-entrypoint-wrapper.sh"]
 
 CMD ["postgres"]

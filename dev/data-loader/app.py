@@ -991,6 +991,9 @@ def upload_file():
         elif file_type == "meds_expense":
             loader = CostDataLoader(db_config)
             result = loader.load_cost_file(tmp_path, sheet_name=sheet_name)
+        elif file_type in ANKETA_TABLES:
+            loader = AnketaCsvLoader(db_config)
+            result = loader.load(ANKETA_TABLES[file_type], tmp_path)
         else:
             return jsonify({"message": f"Неизвестный тип файла: {file_type}"}), 400
 
@@ -1509,6 +1512,192 @@ def copy_plans(table_name):
 @app.route("/api/internal/v1/data-loader/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"})
+
+
+# ============================================================
+# АНКЕТЫ ПАЦИЕНТОВ (амбулаторная / стационарная)
+# ============================================================
+
+# Соответствие типа загружаемого файла (file_type из формы) и таблицы-приёмника.
+ANKETA_TABLES = {
+    "anketa_ambulatory": "anketa_ambulatory",
+    "anketa_stationary": "anketa_stationary",
+}
+
+# Транслитерация кириллицы для формирования безопасных имён колонок.
+_TRANSLIT = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'h', 'ц': 'c', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
+    'і': 'i', 'ї': 'i', 'є': 'e', 'ґ': 'g',
+}
+
+
+def _transliterate(value: str) -> str:
+    return ''.join(_TRANSLIT.get(ch, ch) for ch in str(value).lower())
+
+
+def _sanitize_column_name(header: str, index: int) -> str:
+    """Преобразует заголовок CSV в безопасное имя колонки Postgres.
+
+    Имя приводится к ASCII (транслитерация), недопустимые символы заменяются
+    на «_», повторные подчёркивания схлопываются, длина ограничивается 60 символами.
+    """
+    cleaned = []
+    for ch in _transliterate(header):
+        if ch.isalnum() and ord(ch) < 128:
+            cleaned.append(ch)
+        else:
+            cleaned.append('_')
+    name = ''.join(cleaned)
+    while '__' in name:
+        name = name.replace('__', '_')
+    name = name.strip('_')
+    if not name:
+        name = f'col_{index}'
+    if name[0].isdigit():
+        name = f'c_{name}'
+    return name[:60]
+
+
+def _dedupe_column_names(headers: List[str]) -> List[str]:
+    """Формирует уникальные имена колонок, сохраняя исходный порядок."""
+    result: List[str] = []
+    used: Dict[str, int] = {}
+    for i, header in enumerate(headers):
+        base = _sanitize_column_name(header, i)
+        if base not in used:
+            used[base] = 1
+            result.append(base)
+        else:
+            used[base] += 1
+            candidate = f'{base}_{used[base]}'
+            while candidate in used:
+                used[base] += 1
+                candidate = f'{base}_{used[base]}'
+            used[candidate] = 1
+            result.append(candidate)
+    return result
+
+
+class AnketaCsvLoader:
+    """Загружает CSV-анкеты пациентов в отдельные таблицы.
+
+    Таблицы создаются при первом запуске, повторная загрузка тех же строк
+    не выполняется (уникальный ключ по колонке id + ON CONFLICT DO NOTHING).
+    """
+
+    def __init__(self, db_config: Dict[str, Any]):
+        self.db_config = db_config
+        self.log: List[str] = []
+
+    def _log(self, msg: str):
+        print(msg)
+        self.log.append(msg)
+
+    def load(self, table_name: str, file_path: str) -> Dict[str, Any]:
+        result = {"total": 0, "inserted": 0, "skipped": 0, "log": self.log}
+        conn = None
+        cursor = None
+        try:
+            if not os.path.exists(file_path):
+                self._log(f"❌ Файл не найден: {file_path}")
+                return result
+
+            self._log(f"📋 Чтение файла: {file_path}")
+            df = pd.read_csv(
+                file_path, dtype=str, keep_default_na=False, encoding='utf-8-sig'
+            )
+            df.dropna(how='all', inplace=True)
+            result["total"] = len(df)
+
+            headers = list(df.columns)
+            if not headers:
+                self._log("❌ В файле нет колонок")
+                return result
+
+            column_names = _dedupe_column_names(headers)
+            # Первая колонка ("ID") становится ключом id.
+            id_index = 0
+            column_names[id_index] = 'id'
+            data_columns = column_names[1:]
+
+            self._log(
+                f"📋 Колонок: {len(headers)}; ключ: id (из «{headers[id_index]}»)"
+            )
+
+            conn = psycopg2.connect(**self.db_config)
+            cursor = conn.cursor()
+
+            # Создаём таблицу, если её нет.
+            columns_sql = sql.SQL(", ").join(
+                [sql.SQL("{} TEXT").format(sql.Identifier(c)) for c in data_columns]
+            )
+            create_sql = sql.SQL("CREATE TABLE IF NOT EXISTS {} (id BIGINT PRIMARY KEY{})").format(
+                sql.Identifier(table_name),
+                sql.SQL(", ") + columns_sql if data_columns else sql.SQL(""),
+            )
+            cursor.execute(create_sql)
+            # Гарантируем уникальность id (для уже существующих таблиц).
+            cursor.execute(
+                sql.SQL("CREATE UNIQUE INDEX IF NOT EXISTS {} ON {} (id)").format(
+                    sql.Identifier(f"{table_name}_id_key"), sql.Identifier(table_name)
+                )
+            )
+            # Добавляем недостающие колонки (на случай изменения анкеты).
+            for c in data_columns:
+                cursor.execute(
+                    sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} TEXT").format(
+                        sql.Identifier(table_name), sql.Identifier(c)
+                    )
+                )
+            conn.commit()
+            self._log(f"✅ Таблица {table_name} готова")
+
+            insert_columns = ['id'] + data_columns
+            insert_sql = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT (id) DO NOTHING").format(
+                sql.Identifier(table_name),
+                sql.SQL(", ").join([sql.Identifier(c) for c in insert_columns]),
+                sql.SQL(", ").join([sql.Placeholder()] * len(insert_columns)),
+            )
+
+            inserted = 0
+            skipped = 0
+            for _, row in df.iterrows():
+                raw_id = str(row[headers[id_index]]).strip()
+                if not raw_id.isdigit():
+                    skipped += 1
+                    continue
+                values: List[Any] = [int(raw_id)]
+                for i in range(1, len(headers)):
+                    value = str(row[headers[i]]).strip()
+                    values.append(value if value != '' else None)
+                cursor.execute(insert_sql, values)
+                if cursor.rowcount == 1:
+                    inserted += 1
+                else:
+                    skipped += 1
+            conn.commit()
+
+            result["inserted"] = inserted
+            result["skipped"] = skipped
+            self._log(
+                f"✅ {table_name}: добавлено {inserted}, "
+                f"пропущено (дубли/без id) {skipped} из {result['total']}"
+            )
+            return result
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            self._log(f"❌ Ошибка загрузки {table_name}: {e}")
+            raise
+        finally:
+            if conn:
+                if cursor:
+                    cursor.close()
+                conn.close()
 
 
 if __name__ == "__main__":

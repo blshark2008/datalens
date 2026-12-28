@@ -41,7 +41,11 @@ services:
     volumes:
       - db-postgres:/var/lib/postgresql/data
       - ./postgres/post-init/post-init.sh:/init/post-init/post-init.sh
+<<<<<<< HEAD
       - ./postgres/zz-dashboard-permissions.sql:/docker-entrypoint-initdb.d/zz-dashboard-permissions.sql
+=======
+      - ./postgres/post-init/ru-regions-geo.sql:/init/post-init/ru-regions-geo.sql
+>>>>>>> custom/main
     networks:
       - default
   #
