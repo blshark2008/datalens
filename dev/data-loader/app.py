@@ -996,6 +996,9 @@ def upload_file():
         elif file_type in ANKETA_TABLES:
             loader = AnketaCsvLoader(db_config)
             result = loader.load(ANKETA_TABLES[file_type], tmp_path)
+        elif file_type == "ldp_report":
+            loader = LdpReportLoader(db_config)
+            result = loader.load(tmp_path, request.form.get("year"))
         else:
             return jsonify({"message": f"Неизвестный тип файла: {file_type}"}), 400
 
@@ -1695,6 +1698,159 @@ class AnketaCsvLoader:
             if conn:
                 conn.rollback()
             self._log(f"❌ Ошибка загрузки {table_name}: {e}")
+            raise
+        finally:
+            if conn:
+                if cursor:
+                    cursor.close()
+                conn.close()
+
+
+# ============================================================
+# ОТЧЁТ ЛДП (критерии и квартальные показатели)
+# ============================================================
+
+LDP_TABLE = "ldp_report"
+
+
+class LdpReportLoader:
+    """Загружает отчёт ЛДП (Excel) в таблицу ldp_report.
+
+    Таблица создаётся при первом запуске (CREATE TABLE IF NOT EXISTS).
+    Повторная загрузка тех же критериев за тот же год не выполняется
+    (уникальный ключ (year, criterion_number) + ON CONFLICT DO NOTHING).
+    """
+
+    def __init__(self, db_config: Dict[str, Any]):
+        self.db_config = db_config
+        self.log: List[str] = []
+
+    def _log(self, msg: str):
+        print(msg)
+        self.log.append(msg)
+
+    @staticmethod
+    def _clean(value) -> Any:
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        text = str(value).strip()
+        if text == '' or text.lower() == 'nan':
+            return None
+        return text
+
+    def load(self, file_path: str, year) -> Dict[str, Any]:
+        result = {"total": 0, "inserted": 0, "skipped": 0, "log": self.log}
+
+        year_str = str(year).strip() if year is not None else ''
+        if not year_str.isdigit():
+            raise ValueError("Не указан год загрузки отчёта ЛДП")
+        year_int = int(year_str)
+
+        conn = None
+        cursor = None
+        try:
+            if not os.path.exists(file_path):
+                self._log(f"❌ Файл не найден: {file_path}")
+                return result
+
+            self._log(f"📋 Чтение файла отчёта ЛДП: {file_path} (год {year_int})")
+            xls = pd.ExcelFile(file_path)
+            sheet = "Результаты" if "Результаты" in xls.sheet_names else xls.sheet_names[0]
+            self._log(f"📋 Лист: «{sheet}»")
+
+            # Первая строка — заголовок, данные со второй строки.
+            df = pd.read_excel(file_path, sheet_name=sheet, header=None, dtype=object)
+            data = df.iloc[1:]
+
+            conn = psycopg2.connect(**self.db_config)
+            cursor = conn.cursor()
+
+            # Проверяем существование таблицы и создаём её при необходимости.
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ldp_report (
+                    year INT NOT NULL,
+                    criterion_number TEXT NOT NULL,
+                    criterion_name TEXT,
+                    target TEXT,
+                    q1 TEXT,
+                    q2 TEXT,
+                    q3 TEXT,
+                    q4 TEXT,
+                    PRIMARY KEY (year, criterion_number)
+                )
+                """
+            )
+            conn.commit()
+            self._log(f"✅ Таблица {LDP_TABLE} проверена/создана")
+
+            # Повторная загрузка обновляет показатели (в т.ч. по кварталам),
+            # а не добавляет новые строки и не игнорирует изменения.
+            insert_sql = """
+                INSERT INTO ldp_report
+                    (year, criterion_number, criterion_name, target, q1, q2, q3, q4)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (year, criterion_number) DO UPDATE SET
+                    criterion_name = EXCLUDED.criterion_name,
+                    target = EXCLUDED.target,
+                    q1 = EXCLUDED.q1,
+                    q2 = EXCLUDED.q2,
+                    q3 = EXCLUDED.q3,
+                    q4 = EXCLUDED.q4
+                RETURNING (xmax = 0) AS inserted_flag
+            """
+
+            inserted = 0
+            updated = 0
+            skipped = 0
+            total = 0
+            for _, row in data.iterrows():
+                vals = [self._clean(v) for v in row.tolist()]
+                while len(vals) < 7:
+                    vals.append(None)
+                criterion_number = vals[0]
+                if not criterion_number:
+                    skipped += 1
+                    continue
+                total += 1
+                cursor.execute(
+                    insert_sql,
+                    (
+                        year_int,
+                        criterion_number,
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        vals[4],
+                        vals[5],
+                        vals[6],
+                    ),
+                )
+                returned = cursor.fetchone()
+                if returned and returned[0]:
+                    inserted += 1
+                else:
+                    updated += 1
+            conn.commit()
+
+            result["total"] = total
+            result["inserted"] = inserted
+            result["updated"] = updated
+            result["skipped"] = skipped
+            self._log(
+                f"✅ {LDP_TABLE}: добавлено {inserted}, обновлено {updated}, "
+                f"пропущено (без номера) {skipped} из {total} за {year_int} год"
+            )
+            return result
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            self._log(f"❌ Ошибка загрузки отчёта ЛДП: {e}")
             raise
         finally:
             if conn:
