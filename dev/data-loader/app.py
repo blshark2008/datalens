@@ -1716,9 +1716,11 @@ LDP_TABLE = "ldp_report"
 class LdpReportLoader:
     """Загружает отчёт ЛДП (Excel) в таблицу ldp_report.
 
+    Каждый показатель по кварталу хранится отдельной строкой: поля
+    ``quarter`` (номер квартала) и ``value`` (значение показателя).
     Таблица создаётся при первом запуске (CREATE TABLE IF NOT EXISTS).
-    Повторная загрузка тех же критериев за тот же год не выполняется
-    (уникальный ключ (year, criterion_number) + ON CONFLICT DO NOTHING).
+    Повторная загрузка тех же критериев за тот же год и квартал не дублируется
+    (уникальный ключ (year, criterion_number, quarter) + ON CONFLICT DO UPDATE).
     """
 
     def __init__(self, db_config: Dict[str, Any]):
@@ -1744,7 +1746,7 @@ class LdpReportLoader:
         return text
 
     def load(self, file_path: str, year) -> Dict[str, Any]:
-        result = {"total": 0, "inserted": 0, "skipped": 0, "log": self.log}
+        result = {"total": 0, "inserted": 0, "updated": 0, "skipped": 0, "log": self.log}
 
         year_str = str(year).strip() if year is not None else ''
         if not year_str.isdigit():
@@ -1770,38 +1772,50 @@ class LdpReportLoader:
             conn = psycopg2.connect(**self.db_config)
             cursor = conn.cursor()
 
-            # Проверяем существование таблицы и создаём её при необходимости.
+            # Проверяем существование таблицы. Если это старая схема с колонками
+            # q1..q4 — пересоздаём её под формат «квартал/значение».
+            cursor.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = %s AND table_schema = current_schema()
+                """,
+                (LDP_TABLE,),
+            )
+            existing_columns = {r[0] for r in cursor.fetchall()}
+            if existing_columns and 'quarter' not in existing_columns:
+                self._log(
+                    f"⚠️ Обнаружена старая схема {LDP_TABLE} (q1..q4) — "
+                    f"пересоздаю таблицу под формат «квартал/значение»"
+                )
+                cursor.execute(
+                    sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(LDP_TABLE))
+                )
+
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ldp_report (
                     year INT NOT NULL,
                     criterion_number TEXT NOT NULL,
+                    quarter INT NOT NULL,
                     criterion_name TEXT,
                     target TEXT,
-                    q1 TEXT,
-                    q2 TEXT,
-                    q3 TEXT,
-                    q4 TEXT,
-                    PRIMARY KEY (year, criterion_number)
+                    value TEXT,
+                    PRIMARY KEY (year, criterion_number, quarter)
                 )
                 """
             )
             conn.commit()
             self._log(f"✅ Таблица {LDP_TABLE} проверена/создана")
 
-            # Повторная загрузка обновляет показатели (в т.ч. по кварталам),
-            # а не добавляет новые строки и не игнорирует изменения.
+            # Повторная загрузка обновляет значение показателя за квартал.
             insert_sql = """
                 INSERT INTO ldp_report
-                    (year, criterion_number, criterion_name, target, q1, q2, q3, q4)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (year, criterion_number) DO UPDATE SET
+                    (year, criterion_number, quarter, criterion_name, target, value)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (year, criterion_number, quarter) DO UPDATE SET
                     criterion_name = EXCLUDED.criterion_name,
                     target = EXCLUDED.target,
-                    q1 = EXCLUDED.q1,
-                    q2 = EXCLUDED.q2,
-                    q3 = EXCLUDED.q3,
-                    q4 = EXCLUDED.q4
+                    value = EXCLUDED.value
                 RETURNING (xmax = 0) AS inserted_flag
             """
 
@@ -1811,31 +1825,33 @@ class LdpReportLoader:
             total = 0
             for _, row in data.iterrows():
                 vals = [self._clean(v) for v in row.tolist()]
-                while len(vals) < 7:
-                    vals.append(None)
-                criterion_number = vals[0]
+                criterion_number = vals[0] if len(vals) > 0 else None
                 if not criterion_number:
                     skipped += 1
                     continue
-                total += 1
-                cursor.execute(
-                    insert_sql,
-                    (
-                        year_int,
-                        criterion_number,
-                        vals[1],
-                        vals[2],
-                        vals[3],
-                        vals[4],
-                        vals[5],
-                        vals[6],
-                    ),
-                )
-                returned = cursor.fetchone()
-                if returned and returned[0]:
-                    inserted += 1
-                else:
-                    updated += 1
+                criterion_name = vals[1] if len(vals) > 1 else None
+                target = vals[2] if len(vals) > 2 else None
+                # Показатели по кварталам: столбцы начиная с 4-го (индекс 3 → квартал 1).
+                for col_idx in range(3, len(vals)):
+                    quarter = col_idx - 2
+                    value = vals[col_idx]
+                    total += 1
+                    cursor.execute(
+                        insert_sql,
+                        (
+                            year_int,
+                            criterion_number,
+                            quarter,
+                            criterion_name,
+                            target,
+                            value,
+                        ),
+                    )
+                    returned = cursor.fetchone()
+                    if returned and returned[0]:
+                        inserted += 1
+                    else:
+                        updated += 1
             conn.commit()
 
             result["total"] = total
@@ -1843,8 +1859,9 @@ class LdpReportLoader:
             result["updated"] = updated
             result["skipped"] = skipped
             self._log(
-                f"✅ {LDP_TABLE}: добавлено {inserted}, обновлено {updated}, "
-                f"пропущено (без номера) {skipped} из {total} за {year_int} год"
+                f"✅ {LDP_TABLE}: добавлено {inserted}, обновлено {updated} записей "
+                f"«квартал/значение», пропущено (без номера критерия) {skipped} "
+                f"за {year_int} год"
             )
             return result
         except Exception as e:
